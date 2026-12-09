@@ -9,47 +9,120 @@ on:
 
 jobs:
   run-audit:
-    # This job only runs when a PR comment starts with "/audit"
-    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/audit')
+    # Only accept commands from trusted human collaborators on PRs.
+    # This prevents arbitrary users or bot comments from triggering an audit.
+    if: >-
+      github.event.issue.pull_request &&
+      (github.event.comment.body == '/audit' || startsWith(github.event.comment.body, '/audit ')) &&
+      github.event.comment.user.type != 'Bot' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     permissions:
-      pull-requests: write    
+      pull-requests: write
     runs-on: ubuntu-latest
     steps:
-      # Step 1: Parse the command from the comment (e.g., /audit gas deep)
+      # Step 1: Parse the command without inserting comment text into shell code.
       - name: Parse Command
         id: parse_command
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          COMMENT="${{ github.event.comment.body }}"
-          AUDIT_TYPE=$(echo "$COMMENT" | awk '{print $2}')
-          if [ -z "$AUDIT_TYPE" ]; then AUDIT_TYPE="full"; fi
-          ANALYSIS_MODE=$(echo "$COMMENT" | awk '{print $3}')
-          if [ -z "$ANALYSIS_MODE" ]; then ANALYSIS_MODE="standard"; fi
-          echo "audit_type=$AUDIT_TYPE" >> $GITHUB_OUTPUT
-          echo "analysis_mode=$ANALYSIS_MODE" >> $GITHUB_OUTPUT
+          set -euo pipefail
 
-      # Step 2: Get the exact code from the Pull Request
+          # Accept one-line commands only; the comment remains data in an env var.
+          if [[ "$COMMENT_BODY" == *$'\n'* || "$COMMENT_BODY" == *$'\r'* ]]; then
+            echo "Invalid command: use a single line." >&2
+            exit 1
+          fi
+
+          read -r -a PARTS <<< "$COMMENT_BODY"
+
+          if [[ "${PARTS[0]:-}" != "/audit" || ${#PARTS[@]} -gt 3 ]]; then
+            echo "Invalid audit command." >&2
+            exit 1
+          fi
+
+          AUDIT_TYPE="${PARTS[1]:-full}"
+          ANALYSIS_MODE="${PARTS[2]:-standard}"
+
+          case "$AUDIT_TYPE" in
+            full|security|gas) ;;
+            *) echo "Invalid audit type." >&2; exit 1 ;;
+          esac
+
+          case "$ANALYSIS_MODE" in
+            fast|standard|deep) ;;
+            *) echo "Invalid analysis mode." >&2; exit 1 ;;
+          esac
+
+          echo "audit_type=$AUDIT_TYPE" >> "$GITHUB_OUTPUT"
+          echo "analysis_mode=$ANALYSIS_MODE" >> "$GITHUB_OUTPUT"
+
+      # Step 2: Get the exact code from the Pull Request.
       - name: Get PR's Head SHA
         id: get_sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
         run: |
-          PR_DATA=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" ${{ github.event.issue.pull_request.url }})
-          HEAD_SHA=$(echo $PR_DATA | jq -r '.head.sha')
-          echo "sha=$HEAD_SHA" >> $GITHUB_OUTPUT
-      
-      # Step 3: Trigger the Solidity Prism backend API
+          set -euo pipefail
+
+          PR_DATA=$(curl --fail --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPOSITORY/pulls/$PR_NUMBER")
+
+          HEAD_SHA=$(printf '%s' "$PR_DATA" | jq -er '.head.sha | select(test("^[0-9a-fA-F]{40}$"))')
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      # Step 3: Trigger the Solidity Prism backend API.
       - name: Trigger Audit Backend
+        env:
+          PRISM_ACTION_SECRET: ${{ secrets.PRISM_ACTION_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_ID: ${{ github.event.repository.id }}
+          REPOSITORY_NAME: ${{ github.event.repository.full_name }}
+          OWNER_ID: ${{ github.event.repository.owner.id }}
+          REPOSITORY_URL: ${{ github.event.repository.git_url }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMIT_SHA: ${{ steps.get_sha.outputs.sha }}
+          COMMENTS_URL: ${{ github.event.issue.comments_url }}
+          AUDIT_TYPE: ${{ steps.parse_command.outputs.audit_type }}
+          ANALYSIS_MODE: ${{ steps.parse_command.outputs.analysis_mode }}
         run: |
-          curl -X POST "https://audit.solidityprism.dev/api/v1/github-action-trigger" \
-          -H "Content-Type: application/json" \
-          -H "X-Action-Secret: ${{ secrets.PRISM_ACTION_SECRET }}" \
-          -d '{
-            "repository_id": "${{ github.event.repository.id }}",
-            "repository_name": "${{ github.event.repository.full_name }}",
-            "owner_id": "${{ github.event.repository.owner.id }}",            
-            "repository_url": "${{ github.event.repository.git_url }}",
-            "pr_number": "${{ github.event.issue.number }}",
-            "commit_sha": "${{ steps.get_sha.outputs.sha }}",
-            "comments_url": "${{ github.event.issue.comments_url }}",
-            "github_token": "${{ github.token }}",
-            "audit_type": "${{ steps.parse_command.outputs.audit_type }}",
-            "analysis_mode": "${{ steps.parse_command.outputs.analysis_mode }}"
-          }'   
+          set -euo pipefail
+
+          if [[ -z "$PRISM_ACTION_SECRET" ]]; then
+            echo "PRISM_ACTION_SECRET is not configured." >&2
+            exit 1
+          fi
+
+          # jq encodes every value as JSON; no event data is interpolated into shell code.
+          jq -n \
+            --arg repository_id "$REPOSITORY_ID" \
+            --arg repository_name "$REPOSITORY_NAME" \
+            --arg owner_id "$OWNER_ID" \
+            --arg repository_url "$REPOSITORY_URL" \
+            --arg pr_number "$PR_NUMBER" \
+            --arg commit_sha "$COMMIT_SHA" \
+            --arg comments_url "$COMMENTS_URL" \
+            --arg github_token "$GH_TOKEN" \
+            --arg audit_type "$AUDIT_TYPE" \
+            --arg analysis_mode "$ANALYSIS_MODE" \
+            '{
+              repository_id: $repository_id,
+              repository_name: $repository_name,
+              owner_id: $owner_id,
+              repository_url: $repository_url,
+              pr_number: $pr_number,
+              commit_sha: $commit_sha,
+              comments_url: $comments_url,
+              github_token: $github_token,
+              audit_type: $audit_type,
+              analysis_mode: $analysis_mode
+            }' |
+          curl --fail --silent --show-error --max-time 60 \
+            -X POST "https://audit.solidityprism.dev/api/v1/github-action-trigger" \
+            -H "Content-Type: application/json" \
+            -H "X-Action-Secret: $PRISM_ACTION_SECRET" \
+            --data-binary @-
